@@ -1,0 +1,219 @@
+package {{ package . }}
+
+{{ range packageImports . -}}
+import {{ . }}.copy
+{{ end -}}
+import com.latenighthack.ktbuf.patch.*
+import com.latenighthack.ktbuf.ProtobufWriter
+
+{{- define "message" }}
+inline fun {{ fullyQualifiedName . }}.edit(editor: {{ editorName . }}.() -> Unit): Patch<{{ name . }}> {
+    val context = EditContext()
+    val value = {{ editorName . }}(context, this).apply(editor).build()!!
+    return Patch(context.changes.toList(), value)
+}
+class {{ simpleEditorName . }}(private val context: EditContext, copy: {{ fullyQualifiedName . }}? = null) {
+    private var editorCopy: EditorCopy? = null
+    private fun ensureEditorCopy(index: Int = -1): EditorCopy {
+        if (editorCopy == null) {
+            context.createDefault(index)
+            editorCopy = EditorCopy(context)
+        }
+        return editorCopy!!
+    }
+
+    init {
+        if (copy != null) {
+            val localEditorCopy = EditorCopy(context)
+            {{ range $index, $_ := .NonOneOfFields -}}
+            {{- if .Type.IsRepeated }}
+            localEditorCopy.{{ name . }} = {{ simpleEditorName .Type.Element.Embed }}List(context, copy.{{ name . }})
+            {{ else if .Type.IsEmbed }}
+            localEditorCopy.{{ name . }} = {{ .Type.Embed | editorName }}(context.createScopedContext({{ .Descriptor.Number }}), copy.{{ name . }})
+            {{ else -}}
+            localEditorCopy.{{ name . }} = copy.{{ name . }}
+            {{ end -}}
+            {{ end -}}
+            {{ range $index, $_ := .OneOfs -}}
+            localEditorCopy.{{ name . }} = copy.{{ name . }}
+            {{ end -}}
+            localEditorCopy.unknownFields = copy.unknownFields
+
+            editorCopy = localEditorCopy
+        }
+    }
+    private data class EditorCopy(
+        {{ range $index, $_ := .NonOneOfFields -}}
+
+        {{ if .Type.IsRepeated }}
+        var {{ name . }}: {{ simpleEditorName .Type.Element.Embed }}List,
+        {{- else if .Type.IsEmbed }}
+        var {{ name . }}: {{ .Type.Embed | editorName }},
+        {{ else -}}
+        var {{ name . }}: {{ type . }},
+        {{ end -}}
+        {{ end -}}
+        {{ range $index, $_ := .OneOfs -}}
+        var {{ lowerCamel .Descriptor.Name }}: {{ name .Message }}.OneOf{{ upperCamel .Descriptor.Name }}?,
+        {{ end -}}
+        var unknownFields: ByteArray?
+    ) {
+        constructor(context: EditContext) : this(
+            {{ range $index, $_ := .NonOneOfFields -}}
+
+            {{- if .Type.IsRepeated }}
+            {{ name . }} = {{ simpleEditorName .Type.Element.Embed }}List(context, emptyList()),
+            {{- else if .Type.IsEmbed }}
+            {{ name . }} = {{ .Type.Embed | editorName }}(context.createScopedContext({{ .Descriptor.Number }}), null),
+            {{ else -}}
+            {{ name . }} = {{ default . }},
+            {{ end -}}
+            {{ end -}}
+            {{ range $index, $_ := .OneOfs -}}
+            {{ lowerCamel .Descriptor.Name }} = null,
+            {{ end -}}
+            unknownFields = null
+        )
+    }
+
+    fun build(): {{ name . }}? {
+        return if (editorCopy != null) {
+            val editorCopy = editorCopy!!
+            {{ fullyQualifiedName . }}(
+                {{ range $index, $_ := .OneOfs }}editorCopy.{{ name . }},
+                {{ end -}}
+                {{ range $index, $_ := .NonOneOfFields }}
+                {{- if .Type.IsRepeated -}}
+                editorCopy.{{ name . }}.toList(),
+                {{ else if .Type.IsEmbed -}}
+                editorCopy.{{ name . }}.build(),
+                {{ else -}}
+                editorCopy.{{ name . }},
+                {{ end -}}
+                {{ end -}}
+                editorCopy.unknownFields
+            )
+        } else {
+            null
+        }
+    }
+
+    {{- range .OneOfs }}
+
+    val {{ name . }} = OneOf{{ .Name.UpperCamelCase }}Editor()
+    inner class OneOf{{ .Name.UpperCamelCase }}Editor {
+        {{- range .Fields }}
+
+        var {{ name . }}: {{ typeNonNull . }}?
+            set(value) {
+                editorCopy.{{ lowerCamel .OneOf.Descriptor.Name }} = value?.let { {{ name .OneOf.Message }}.OneOf{{ upperCamel .OneOf.Descriptor.Name }}.{{ name . }}(it) }
+            }
+              get() = (editorCopy.{{ lowerCamel .OneOf.Descriptor.Name }} as? {{ name .OneOf.Message }}.OneOf{{ upperCamel .OneOf.Descriptor.Name }}.{{ name . }})?.value
+            {{-  if .Type.IsEmbed }}
+
+        fun {{ name . }}(editor: {{ .Type.Embed | editorName }}.() -> Unit) {
+            editorCopy.{{ lowerCamel .OneOf.Descriptor.Name }} = ((editorCopy.{{ lowerCamel .OneOf.Descriptor.Name }} as? {{ name .OneOf.Message }}.OneOf{{ upperCamel .OneOf.Descriptor.Name }}.{{ name . }})?.value ?: ({{ .Type.Embed | editorName }}().build())).copy(editor).let { {{ name .OneOf.Message }}.OneOf{{ upperCamel .OneOf.Descriptor.Name }}.{{ name . }}(it) }
+        }
+            {{- end }}
+        {{- end }}
+
+        fun fromOneOf{{ .Name.UpperCamelCase }}(other: {{ name .Message}}.OneOf{{ .Name.UpperCamelCase }}?) {
+            editorCopy.{{ name . }} = other
+        }
+    }
+    {{- end }}
+
+    {{- range .NonOneOfFields }}
+
+        {{- if .Type.IsEmbed }}
+    var {{ name . }}: {{ editorName .Type.Embed }}?
+        set(value) {
+            val innerValue = value?.build()
+            ensureEditorCopy().{{ name . }} = {{ editorName .Type.Embed }}(context.createScopedContext({{ .Descriptor.Number }}), innerValue)
+            if (innerValue != null) {
+                context.replace({{ .Descriptor.Number }}, innerValue.toByteArray())
+            }
+        }
+        get() = editorCopy?.{{ name . }} ?: {{ default . }}
+
+    fun {{ name . }}(editor: {{ editorName .Type.Embed }}.() -> Unit) {
+        val changesBeforeEdit = context.changes.size
+        val copy = {{ editorName .Type.Embed }}(context.createScopedContext({{ .Descriptor.Number }}), editorCopy?.{{ name . }}?.build())
+
+        copy.editor()
+
+        if (changesBeforeEdit < context.changes.size) {
+            ensureEditorCopy(changesBeforeEdit).{{ name . }} = copy
+        } else if (changesBeforeEdit == context.changes.size) {
+            // nothing to be done
+        } else {
+            TODO("inconsistency")
+        }
+    }
+        {{- else if .Type.IsMap }}
+    inner class {{ name . }}MapEditor {
+            {{- if .Type.Element.IsEmbed }}
+        infix fun {{ elTypeName .Type.Key }}.to(value: {{ name .Type.Element.Embed }}) {
+            editorCopy.{{ name . }} = editorCopy.{{ name . }} + Pair(this, value)
+        }
+            {{- end }}
+        fun {{ .Type.Element.Embed.Name.LowerCamelCase.String }}(key: {{ elTypeName .Type.Key }}, editor: {{ editorName .Type.Element.Embed }}.() -> Unit) {
+            key to {{ editorName .Type.Element.Embed }}().apply(editor).build()
+        }
+    }
+
+    inline fun {{ name . }}(editor: {{ name . }}MapEditor.() -> Unit) {
+        {{ name . }}MapEditor().apply(editor)
+    }
+
+        {{- else if .Type.IsRepeated }}
+
+    class {{ simpleEditorName .Type.Element.Embed }}List(
+        context: EditContext,
+        list: List<{{ name .Type.Element.Embed }}>
+    ) : EditorList<{{ name .Type.Element.Embed }}>(context, {{ .Descriptor.Number }}, {{ name .Type.Element.Embed }}::toByteArray, list) {
+        fun edit(index: Int, editor: {{ editorName .Type.Element.Embed }}.() -> Unit): {{ editorName .Type.Element.Embed }} {
+            val original = get(index)
+            val messageEditor = {{ editorName .Type.Element.Embed }}(context, original)
+
+            messageEditor.editor()
+
+            return messageEditor
+        }
+
+        fun add(builder: RootMessage_RepeatedMessageBuilder.() -> Unit) {
+            val copy = RootMessage_RepeatedMessageBuilder()
+
+            copy.builder()
+
+            add(copy.build())
+        }
+    }
+
+    fun {{ name . }}(editor: {{ simpleEditorName .Type.Element.Embed }}List.() -> Unit) {
+        val changesBeforeEdit = context.changes.size
+
+        ensureEditorCopy().{{ name . }}.apply(editor)
+
+        if (changesBeforeEdit < context.changes.size) {
+            ensureEditorCopy(changesBeforeEdit)
+        } else if (changesBeforeEdit >= context.changes.size) {
+            // nothing to be done
+        } else {
+            TODO("inconsistency")
+        }
+    }
+        {{- else }}
+
+    var {{ name . }}: {{ type . }}
+        set(value) {
+            ensureEditorCopy().{{ name . }} = value
+            context.replace({{ .Descriptor.Number }}, value, ProtobufWriter::encode)
+        }
+        get() = editorCopy?.{{ name . }} ?: {{ default . }}
+
+        {{- end }}
+    {{ end }}
+}
+{{ end }}
+{{ range .AllMessages }}{{ template "message" . }}{{ end -}}
